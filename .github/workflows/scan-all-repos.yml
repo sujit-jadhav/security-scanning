@@ -1,0 +1,208 @@
+# Copyright 2026 OpenCHAMI Contributors
+# SPDX-License-Identifier: MIT
+#
+# Org-wide security scanning workflow for all OpenCHAMI repositories.
+# Runs weekly and on-demand. Scans Go dependencies with govulncheck,
+# source code with Trivy, and container images on ghcr.io/openchami.
+#
+# Results are uploaded as SARIF to GitHub Security tab and aggregated
+# at https://github.com/orgs/OpenCHAMI/security/overview
+---
+name: Org-Wide Security Scan
+
+on:
+  schedule:
+    - cron: '0 2 * * 1'  # Weekly Monday 2am UTC
+  workflow_dispatch:
+    inputs:
+      severity:
+        description: 'Minimum severity to report'
+        required: false
+        default: 'CRITICAL,HIGH'
+        type: choice
+        options:
+          - 'CRITICAL'
+          - 'CRITICAL,HIGH'
+          - 'CRITICAL,HIGH,MEDIUM'
+
+permissions:
+  contents: read
+  security-events: write
+  packages: read
+
+env:
+  SEVERITY: ${{ inputs.severity || 'CRITICAL,HIGH' }}
+
+jobs:
+  # ── Discover all non-archived repos in the org ──
+  discover:
+    name: Discover Repositories
+    runs-on: ubuntu-latest
+    outputs:
+      go_repos: ${{ steps.classify.outputs.go_repos }}
+      all_repos: ${{ steps.list.outputs.repos }}
+    steps:
+      - name: List all OpenCHAMI repos
+        id: list
+        env:
+          GH_TOKEN: ${{ secrets.ORG_SCAN_TOKEN }}
+        run: |
+          repos=$(gh api --paginate /orgs/OpenCHAMI/repos \
+            --jq '[.[] | select(.archived == false) | .name]')
+          echo "repos=${repos}" >> $GITHUB_OUTPUT
+          echo "### Discovered $(echo "$repos" | jq length) repositories" >> $GITHUB_STEP_SUMMARY
+
+      - name: Classify repos by language
+        id: classify
+        env:
+          GH_TOKEN: ${{ secrets.ORG_SCAN_TOKEN }}
+        run: |
+          go_repos='[]'
+          for repo in $(echo '${{ steps.list.outputs.repos }}' | jq -r '.[]'); do
+            # Check if repo has go.mod
+            has_go=$(gh api "repos/OpenCHAMI/${repo}/contents/go.mod" \
+              --jq '.name' 2>/dev/null || echo "")
+            if [ "$has_go" = "go.mod" ]; then
+              go_repos=$(echo "$go_repos" | jq --arg r "$repo" '. + [$r]')
+            fi
+          done
+          echo "go_repos=${go_repos}" >> $GITHUB_OUTPUT
+          echo "### Go repositories: $(echo "$go_repos" | jq length)" >> $GITHUB_STEP_SUMMARY
+          echo "$go_repos" | jq -r '.[]' >> $GITHUB_STEP_SUMMARY
+
+  # ── Go dependency vulnerability scan ──
+  govulncheck:
+    name: "govulncheck / ${{ matrix.repo }}"
+    needs: discover
+    runs-on: ubuntu-latest
+    if: needs.discover.outputs.go_repos != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        repo: ${{ fromJson(needs.discover.outputs.go_repos) }}
+    steps:
+      - name: Checkout ${{ matrix.repo }}
+        uses: actions/checkout@v7
+        with:
+          repository: OpenCHAMI/${{ matrix.repo }}
+          token: ${{ secrets.ORG_SCAN_TOKEN }}
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Run govulncheck
+        id: vulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          echo "## govulncheck: ${{ matrix.repo }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          govulncheck ./... >> $GITHUB_STEP_SUMMARY 2>&1 || echo "VULNERABLE=true" >> $GITHUB_ENV
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'table'
+          severity: ${{ env.SEVERITY }}
+        continue-on-error: true
+
+  # ── Scan container images on ghcr.io/openchami ──
+  discover-images:
+    name: Discover Container Images
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.find.outputs.images }}
+    steps:
+      - name: Find images with containers
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.ORG_SCAN_TOKEN }}
+        run: |
+          # List all container packages in the org
+          images=$(gh api --paginate /orgs/OpenCHAMI/packages?package_type=container \
+            --jq '[.[] | {name: .name, tag: "latest"}]' 2>/dev/null || echo '[]')
+          echo "images=${images}" >> $GITHUB_OUTPUT
+          echo "### Container images: $(echo "$images" | jq length)" >> $GITHUB_STEP_SUMMARY
+          echo "$images" | jq -r '.[].name' >> $GITHUB_STEP_SUMMARY
+
+  container-scan:
+    name: "trivy / ghcr.io/${{ matrix.image.name }}"
+    needs: discover-images
+    runs-on: ubuntu-latest
+    if: needs.discover-images.outputs.images != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        image: ${{ fromJson(needs.discover-images.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull image
+        id: pull
+        run: |
+          if docker pull ghcr.io/openchami/${{ matrix.image.name }}:${{ matrix.image.tag }} 2>/dev/null; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "⚠️ Image ghcr.io/openchami/${{ matrix.image.name }}:${{ matrix.image.tag }} not found" >> $GITHUB_STEP_SUMMARY
+          fi
+        continue-on-error: true
+
+      - name: Scan with Trivy (SARIF)
+        if: steps.pull.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/openchami/${{ matrix.image.name }}:${{ matrix.image.tag }}'
+          format: 'sarif'
+          output: 'trivy-${{ matrix.image.name }}.sarif'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          vuln-type: 'os,library'
+        continue-on-error: true
+
+      - name: Upload SARIF to GitHub Security
+        if: steps.pull.outputs.exists == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-${{ matrix.image.name }}.sarif'
+          category: 'container/${{ matrix.image.name }}'
+        continue-on-error: true
+
+      - name: Scan with Trivy (table summary)
+        if: steps.pull.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: 'ghcr.io/openchami/${{ matrix.image.name }}:${{ matrix.image.tag }}'
+          format: 'table'
+          severity: ${{ env.SEVERITY }}
+          vuln-type: 'os,library'
+        continue-on-error: true
+
+  # ── Summary report ──
+  summary:
+    name: Scan Summary
+    needs: [govulncheck, container-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate summary
+        run: |
+          echo "# OpenCHAMI Org-Wide Security Scan Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Date**: $(date -u '+%Y-%m-%d %H:%M UTC')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Severity filter**: ${{ env.SEVERITY }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **govulncheck**: ${{ needs.govulncheck.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **container-scan**: ${{ needs.container-scan.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Full results: https://github.com/orgs/OpenCHAMI/security/overview" >> $GITHUB_STEP_SUMMARY

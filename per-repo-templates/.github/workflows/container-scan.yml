@@ -1,0 +1,85 @@
+# Container image vulnerability scanning for OpenCHAMI repositories.
+# Scans the built image on ghcr.io after release and on weekly schedule.
+# Catches OS-level CVEs (e.g., openssl, glibc) and library vulnerabilities
+# that exist in the container runtime but not in the source code.
+---
+name: Container Image Scan
+
+on:
+  # Trigger after release workflow pushes images
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  # Weekly scan catches newly disclosed CVEs against existing images
+  schedule:
+    - cron: '0 8 * * 1'  # Weekly Monday 8am UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  packages: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ghcr.io/openchami/${{ github.event.repository.name }}
+
+jobs:
+  scan-image:
+    name: Scan Container Image
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'success'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine image tag
+        id: tag
+        run: |
+          TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "latest")
+          echo "tag=${TAG}" >> $GITHUB_OUTPUT
+
+      - name: Pull image
+        id: pull
+        run: |
+          if docker pull ${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }} 2>/dev/null; then
+            echo "exists=true" >> $GITHUB_OUTPUT
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+            echo "::warning::Image ${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }} not found"
+          fi
+
+      - name: Scan with Trivy (SARIF for GitHub Security tab)
+        if: steps.pull.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: '${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }}'
+          format: 'sarif'
+          output: 'trivy-image.sarif'
+          severity: 'CRITICAL,HIGH,MEDIUM'
+          vuln-type: 'os,library'
+
+      - name: Upload SARIF to GitHub Security
+        if: steps.pull.outputs.exists == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: 'trivy-image.sarif'
+          category: 'container-image'
+
+      - name: Fail on CRITICAL vulnerabilities
+        if: steps.pull.outputs.exists == 'true'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: '${{ env.IMAGE_NAME }}:${{ steps.tag.outputs.tag }}'
+          format: 'table'
+          severity: 'CRITICAL'
+          exit-code: '1'
+          vuln-type: 'os,library'
